@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+.env
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Local databases and logs
+sab_memory.db
+*.db
+*_log.txt
+test_results.txt

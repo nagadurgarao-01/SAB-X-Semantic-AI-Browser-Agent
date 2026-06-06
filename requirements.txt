@@ -1,0 +1,8 @@
+playwright
+beautifulsoup4
+openai
+pydantic
+pytest
+python-dotenv
+requests
+rich
