@@ -2,24 +2,25 @@
 import json
 import logging
 from .models import TaskPlan, SubTask
-from .llm import DEFAULT_MODEL, create_client, extract_message_text
+from .llm import DEFAULT_MODEL, create_client, extract_message_text, resilient_chat_call
 
 logger = logging.getLogger("TaskPlanner")
+
 
 class TaskPlanner:
     """
     SAB-X Planning Engine.
     Breaks down complex, high-level user goals into structured, sequential sub-tasks.
+    Uses resilient LLM calls with automatic retry on transient API errors.
     """
-    
+
     def __init__(self, model: str = DEFAULT_MODEL):
         self.client = create_client()
         self.model = model
 
-        
     def generate_plan(self, goal: str, starting_url: str) -> TaskPlan:
         """Prompts the LLM to generate a step-by-step execution plan."""
-        
+
         system_prompt = f"""
         You are the Master Planner for SAB-X (Semantic AI Browser).
         You are planning steps for a Playwright browser agent.
@@ -49,35 +50,36 @@ class TaskPlanner:
             ]
         }}
         """
-        
+
         user_prompt = f"Goal: {goal}\nStarting URL: {starting_url}"
-        
+
         try:
-            response = self.client.chat.completions.create(
+            response = resilient_chat_call(
+                self.client,
                 model=self.model,
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
+                    {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.2,
                 max_tokens=1000,
-                response_format={"type": "json_object"}
+                response_format={"type": "json_object"},
             )
-            
+
             raw_json = extract_message_text(response.choices[0].message)
             # Clean possible markdown blocks
             if raw_json.startswith("```json"):
                 raw_json = raw_json[7:-3]
             elif raw_json.startswith("```"):
                 raw_json = raw_json[3:-3]
-                
+
             plan_data = json.loads(raw_json)
             return TaskPlan(**plan_data)
-            
+
         except Exception as e:
             logger.error(f"Failed to generate task plan: {e}")
-            # Fallback block
+            # Fallback: treat the whole goal as a single step.
             return TaskPlan(
                 reasoning="Fallback plan generation due to API error.",
-                sub_tasks=[SubTask(step_number=1, description=goal)]
+                sub_tasks=[SubTask(step_number=1, description=goal)],
             )

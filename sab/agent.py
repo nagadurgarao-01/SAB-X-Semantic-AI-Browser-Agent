@@ -1,25 +1,40 @@
 # agent.py
 import logging
 import json
-from pydantic import BaseModel
 from typing import Optional, List
 from .models import AIAgentDecision
-from .llm import DEFAULT_MODEL, create_client, extract_message_text
+from .llm import DEFAULT_MODEL, create_client, extract_message_text, resilient_chat_call
 
 logger = logging.getLogger("AIAgent")
 
+# Number of most-recent actions to include in the LLM prompt.
+# 12 steps retains enough context for multi-stage flows (login → OTP → navigate → extract)
+# without blowing past typical context-window budgets.
+HISTORY_WINDOW = 12
+
+
 class AIAgent:
     """Uses a large language model to decide the next action based on the goal and semantic context."""
-    
+
     def __init__(self, model: str = DEFAULT_MODEL):
         self.model = model
         self.client = create_client()
-        
-    def decide_next_action(self, goal: str, active_plan: str, semantic_context: str, current_url: str, previous_actions: list, memory_hints: Optional[List[str]] = None, stagnation_escape: bool = False) -> AIAgentDecision:
+
+    def decide_next_action(
+        self,
+        goal: str,
+        active_plan: str,
+        semantic_context: str,
+        current_url: str,
+        previous_actions: list,
+        memory_hints: Optional[List[str]] = None,
+        stagnation_escape: bool = False,
+    ) -> AIAgentDecision:
         """
-        Queries the LLM with the page state, active plan, and goal, returning a structured decision.
+        Queries the LLM with the page state, active plan, and goal,
+        returning a structured decision. Retries automatically on transient API errors.
         """
-        
+
         stagnation_block = ""
         if stagnation_escape:
             stagnation_block = """
@@ -94,13 +109,21 @@ class AIAgent:
         }}
         Do not wrap the JSON in Markdown formatting like ```json, just return the raw JSON object string.
         """
-        
-        history_text = "\n".join([f"- {a}" for a in previous_actions[-5:]]) if previous_actions else "None"
-        
+
+        # Increased from 5 to HISTORY_WINDOW (12) to retain context across multi-stage flows.
+        history_text = (
+            "\n".join([f"- {a}" for a in previous_actions[-HISTORY_WINDOW:]])
+            if previous_actions
+            else "None"
+        )
+
         memory_text = ""
         if memory_hints:
-            memory_text = "\n\nMEMORY RECALL (successful past actions on similar pages):\n" + "\n".join([f"- {h}" for h in memory_hints])
-        
+            memory_text = (
+                "\n\nMEMORY RECALL (successful past actions on similar pages):\n"
+                + "\n".join([f"- {h}" for h in memory_hints])
+            )
+
         user_prompt = f"""
         CURRENT URL: {current_url}
         
@@ -113,28 +136,32 @@ class AIAgent:
         
         What is your next action?
         """
-        
-        completion = self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=1,
-            top_p=1,
-            max_tokens=4096
-        )
-        
-        content = extract_message_text(completion.choices[0].message).strip()
-        if content.startswith("```json"):
-            content = content[7:]
-        if content.startswith("```"):
-            content = content[3:]
-        if content.endswith("```"):
-            content = content[:-3]
-            
+
+        def _parse_response(raw: str) -> dict:
+            raw = raw.strip()
+            for prefix in ("```json", "```"):
+                if raw.startswith(prefix):
+                    raw = raw[len(prefix):]
+            if raw.endswith("```"):
+                raw = raw[:-3]
+            return json.loads(raw.strip())
+
+        # ── Primary call (with automatic retry on transient errors) ───────────
+        content = ""
         try:
-            data = json.loads(content.strip())
+            completion = resilient_chat_call(
+                self.client,
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=1,
+                top_p=1,
+                max_tokens=4096,
+            )
+            content = extract_message_text(completion.choices[0].message).strip()
+            data = _parse_response(content)
             data.setdefault("action_value", "")
             data.setdefault("element_id", "")
             data.setdefault("confidence_score", 0.5)
@@ -146,10 +173,10 @@ class AIAgent:
                 action_type="wait",
                 action_value="",
                 confidence_score=0.1,
-                reasoning=f"System error: Failed to output valid JSON. Must stick to strict JSON in next turn."
+                reasoning="System error: Failed to output valid JSON. Must stick to strict JSON in next turn.",
             )
 
-        # Low-confidence retry: re-prompt once with stricter instruction
+        # ── Low-confidence retry ───────────────────────────────────────────
         if decision.confidence_score < 0.4:
             logger.warning(f"Low confidence ({decision.confidence_score}). Retrying with stricter prompt...")
             retry_prompt = (
@@ -160,26 +187,21 @@ class AIAgent:
                 f"Return strict JSON."
             )
             try:
-                retry_completion = self.client.chat.completions.create(
+                retry_completion = resilient_chat_call(
+                    self.client,
                     model=self.model,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                         {"role": "assistant", "content": content},
-                        {"role": "user", "content": retry_prompt}
+                        {"role": "user", "content": retry_prompt},
                     ],
                     temperature=0.5,
                     top_p=1,
-                    max_tokens=4096
+                    max_tokens=4096,
                 )
                 retry_content = extract_message_text(retry_completion.choices[0].message).strip()
-                if retry_content.startswith("```json"):
-                    retry_content = retry_content[7:]
-                if retry_content.startswith("```"):
-                    retry_content = retry_content[3:]
-                if retry_content.endswith("```"):
-                    retry_content = retry_content[:-3]
-                retry_data = json.loads(retry_content.strip())
+                retry_data = _parse_response(retry_content)
                 decision = AIAgentDecision(**retry_data)
                 logger.info(f"Retry decision: {decision.action_type} (confidence: {decision.confidence_score})")
             except Exception as retry_err:

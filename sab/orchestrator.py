@@ -30,19 +30,26 @@ class SABOrchestrator:
     to autonomously accomplish tasks on the web.
     """
 
-    def __init__(self, headless: bool = True, max_steps: int = 30, secrets: dict = None):
+    def __init__(
+        self,
+        headless: bool = True,
+        max_steps: int = 30,
+        secrets: dict = None,
+        locale: str = "en-US",
+        timezone_id: str = "America/New_York",
+    ):
         load_dotenv()
-        
+
         self.secrets = secrets or {}
-        
+
         self.state = SessionState()
         self.state_machine = ExecutionController()
         self.state_machine.max_transitions = max_steps
-        
+
         self.ui = SABUIManager()
-        
+
         # Core components
-        self.browser = BrowserEngine(headless=headless)
+        self.browser = BrowserEngine(headless=headless, locale=locale, timezone_id=timezone_id)
         self.parser = DOMParser()
         self.semantic = SemanticEngine()
         self.planner = TaskPlanner()
@@ -50,7 +57,7 @@ class SABOrchestrator:
         self.agent = AIAgent()
         self.action_engine = ActionEngine(self.browser, secrets=self.secrets)
         self.memory = AgentMemory()
-        
+
         self.executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="SAB-LLM")
 
     def _run_validation(self, sub_task_desc, current_url, semantic_context):
@@ -166,6 +173,10 @@ class SABOrchestrator:
 
             self.state_machine.set_state(SystemState.INITIALIZING, "Starting main execution loop")
 
+            # Track whether auth is required — computed once per loop so it is
+            # never stale across iteration boundaries.
+            auth_required = self.is_auth_required(goal, start_url)
+
             while self.state_machine.current_state not in [SystemState.COMPLETED, SystemState.FAILED]:
                 step_start = perf_counter()
                 self.ui.print_step_header(self.state_machine._transition_count, self.state_machine.max_transitions)
@@ -191,13 +202,15 @@ class SABOrchestrator:
                     login_submit_attempts = 0
 
                 # 2. State Context Evaluation (Implicit Transitions)
+                # Recompute auth_required every iteration against the CURRENT url so it
+                # is never stale when used later in the same loop body.
+                auth_required = self.is_auth_required(goal, current_url)
+
                 active_task_desc = ""
                 if current_subtask_idx < len(task_plan.sub_tasks):
                     active_task_desc = task_plan.sub_tasks[current_subtask_idx].description
 
-
                     # Do not advance to non-login tasks until authentication is complete.
-                    auth_required = self.is_auth_required(goal, current_url)
                     if auth_required and not self.state.login_completed:
                         active_lower = active_task_desc.lower()
                         login_like = any(k in active_lower for k in ["login", "sign in", "authenticate", "otp", "verification"])
@@ -226,6 +239,8 @@ class SABOrchestrator:
                     self.state.login_completed = True
                     self.state.record_action("SYSTEM STATE: USER IS LOGGED IN. DO NOT LOGIN AGAIN.")
                     logger.info("🔓 [bold green]Strong login marker detected[/bold green] — locking authenticated state.")
+                    # Persist session so next run can skip OTP login
+                    self.browser.save_session()
                 
                 is_stagnant = self.state.check_stagnation(current_url, semantic_context)
                 is_otp_pending = False
@@ -271,10 +286,22 @@ class SABOrchestrator:
 
                     if self.state_machine.current_state == SystemState.STAGNANT:
                         logger.warning(f"🔄 STAGNATION DETECTED on {current_url[:60]}... — delegating escape to LLM")
-                        
-                        # --- FIX 3a: Blocked page stagnation guard ---
+
+                        # Screenshot fallback on near-empty / blocked pages
                         if len(elements) <= 10 and len(self.state.history) < 2:
-                            logger.error("🛑 Stagnation on near-empty page — site may still be blocking automation. Halting.")
+                            import os as _os
+                            from datetime import datetime as _dt
+                            shot_dir = "screenshots"
+                            shot_path = _os.path.join(
+                                shot_dir,
+                                f"stagnation_{_dt.now().strftime('%Y%m%d_%H%M%S')}.png"
+                            )
+                            _os.makedirs(shot_dir, exist_ok=True)
+                            self.browser.take_screenshot(shot_path)
+                            logger.error(
+                                f"🛑 Stagnation on near-empty page — site may be blocking automation. "
+                                f"Screenshot saved to [bold]{shot_path}[/bold]. Halting."
+                            )
                             return False
 
                         decision = self._run_agent_decision(
@@ -477,4 +504,5 @@ class SABOrchestrator:
         finally:
             self.browser.stop()
             self.executor.shutdown(wait=False)
+            self.memory.close()  # Close the persistent SQLite connection cleanly
             logger.info("👋 Systems offline.")

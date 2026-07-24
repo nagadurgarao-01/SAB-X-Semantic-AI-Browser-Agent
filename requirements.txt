@@ -1,8 +1,8 @@
-playwright
-beautifulsoup4
-openai
-pydantic
-pytest
-python-dotenv
-requests
-rich
+playwright==1.49.0
+beautifulsoup4==4.12.3
+openai==1.59.3
+pydantic==2.10.4
+pytest==8.3.4
+python-dotenv==1.0.1
+requests==2.32.3
+rich==13.9.4
